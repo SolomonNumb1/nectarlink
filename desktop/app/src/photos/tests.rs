@@ -731,3 +731,30 @@ fn thumbnails_dont_push_each_other_out_with_full_photos() {
     let over = over_the_limit(&newest_first, 2, 1);
     assert_eq!(over, ["thumb-3.jpg", "full-2.jpg", "shown-3.jpg"].map(PathBuf::from));
 }
+
+#[cfg(windows)]
+#[test]
+fn cached_clipboard_uses_real_filename_and_keeps_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let cached = dir.path().join("full-deadbeef.png");
+    let wide = crate::platform::image::Bitmap { width: 2, height: 2, bgra: [255, 0, 0, 255].repeat(4) };
+    let png = crate::platform::image::encode_png(&wide).unwrap();
+    std::fs::write(&cached, &png).unwrap();
+
+    let phone = DeviceId([0x09; 32]);
+    let mut state = GalleryState::default();
+    state.items.push(PhotoItem {
+        id: "media:42".into(),
+        name: "Screenshot 1.png".into(),
+        size: png.len() as u64,
+        ..photo(42)
+    });
+    state.full_files.insert("media:42".into(), cached.clone());
+
+    let sources = cached_clipboard_sources(&state, phone, &["media:42".into()]).expect("cached");
+    assert_eq!(sources, vec![(cached.clone(), "Screenshot 1.png".into())]);
+
+    let (_tmp, paths, _dib) = stage_clipboard_sources(&sources, 0).expect("staged");
+    assert_eq!(paths[0].file_name().and_then(|n| n.to_str()), Some("Screenshot 1.png"));
+    assert!(cached.exists());
+}

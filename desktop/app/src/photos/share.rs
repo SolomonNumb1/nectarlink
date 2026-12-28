@@ -44,7 +44,45 @@ pub fn copy_rotated(id: String, quarter_turns: i32) {
 }
 
 #[cfg(windows)]
+fn cached_clipboard_sources(
+    s: &GalleryState,
+    phone: DeviceId,
+    ids: &[String],
+) -> Option<Vec<(PathBuf, String)>> {
+    ids.iter()
+        .map(|id| {
+            let path =
+                s.full_files.get(id).filter(|p| p.exists()).cloned().or_else(|| cached_full(phone, id))?;
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
+            let name = s.items.iter().find(|i| &i.id == id).map(|i| i.name.as_str()).unwrap_or_default();
+            Some((path, sanitize_drag_filename(name, ext)))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn finish_staged_clipboard(
+    phone: DeviceId,
+    staged: Option<(tempfile::TempDir, Vec<PathBuf>, Option<Vec<u8>>)>,
+    downloaded: Vec<PathBuf>,
+) {
+    gallery_state(|g| {
+        if g.device == Some(phone) {
+            g.saving = false;
+            g.clipboard_ready = staged.map(|(directory, paths, image)| GalleryClipboard {
+                directory,
+                paths,
+                image,
+                downloaded,
+            });
+        }
+    });
+    gallery_changed();
+}
+
+#[cfg(windows)]
 fn copy_items_with_rotation(ids: Vec<String>, rotation_quarter_turns: u8) {
+    let turns = rotation_quarter_turns % 4;
     let mut unique = HashSet::new();
     if ids.is_empty()
         || ids.len() > GALLERY_SELECTION_LIMIT
@@ -54,19 +92,30 @@ fn copy_items_with_rotation(ids: Vec<String>, rotation_quarter_turns: u8) {
     {
         return;
     }
-    let Some(phone) = gallery_state(|g| {
+    let Some((phone, cached)) = gallery_state(|g| {
         let phone = g.device.filter(|_| !g.saving && !g.has_active_download())?;
+        let cached = cached_clipboard_sources(g, phone, &ids);
         g.saving = true;
-        Some(phone)
+        Some((phone, cached))
     }) else {
         return;
     };
     gallery_changed();
+    if let Some(sources) = cached {
+        let spawned = nectarlink_core::threads::spawn("photos-copy-cached", move || {
+            let staged = stage_clipboard_sources(&sources, turns);
+            finish_staged_clipboard(phone, staged, Vec::new());
+        });
+        if spawned.is_none() {
+            finish_staged_clipboard(phone, None, Vec::new());
+        }
+        return;
+    }
     fetch_clipboard_batch(ClipboardTransfer {
         phone,
         ids,
         downloaded: Vec::new(),
-        rotation_quarter_turns: rotation_quarter_turns % 4,
+        rotation_quarter_turns: turns,
     });
 }
 
@@ -100,20 +149,7 @@ pub(super) fn complete_clipboard_batch(mut transfer: ClipboardTransfer, device: 
         return;
     }
     let staged = stage_clipboard_files(&transfer.downloaded, transfer.rotation_quarter_turns);
-    gallery_state(|g| {
-        if g.device == Some(phone) {
-            g.saving = false;
-        }
-        if g.device == Some(phone) {
-            g.clipboard_ready = staged.map(|(directory, paths, image)| GalleryClipboard {
-                directory,
-                paths,
-                image,
-                downloaded: transfer.downloaded,
-            });
-        }
-    });
-    gallery_changed();
+    finish_staged_clipboard(phone, staged, transfer.downloaded);
 }
 
 #[cfg(windows)]
@@ -121,13 +157,22 @@ pub(super) fn stage_clipboard_files(
     files: &[PathBuf],
     rotation_quarter_turns: u8,
 ) -> Option<(tempfile::TempDir, Vec<PathBuf>, Option<Vec<u8>>)> {
+    let sources: Vec<(PathBuf, String)> = files.iter().map(|p| (p.clone(), file_name_of(p))).collect();
+    stage_clipboard_sources(&sources, rotation_quarter_turns)
+}
+
+#[cfg(windows)]
+pub(super) fn stage_clipboard_sources(
+    sources: &[(PathBuf, String)],
+    rotation_quarter_turns: u8,
+) -> Option<(tempfile::TempDir, Vec<PathBuf>, Option<Vec<u8>>)> {
     let turns = rotation_quarter_turns % 4;
     let result = (|| -> std::io::Result<_> {
         let directory = tempfile::Builder::new().prefix("nectarlink-photos-").tempdir()?;
-        let mut paths = Vec::with_capacity(files.len());
+        let mut paths = Vec::with_capacity(sources.len());
         // Leave Downloads intact until every file is staged successfully.
-        for source in files {
-            let target = free_path(directory.path(), &file_name_of(source));
+        for (source, name) in sources {
+            let target = free_path(directory.path(), name);
             let linked = turns == 0 && std::fs::hard_link(source, &target).is_ok();
             if !linked {
                 if crate::platform::free_space(directory.path()).is_some_and(|available| {
